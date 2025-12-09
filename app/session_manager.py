@@ -23,9 +23,30 @@ class ProviderWorker:
         self.input_queue = queue.Queue()
         self.stop_event = threading.Event()
         self.bot = None
+        self.status = "INITIALIZING"  # New status tracking
         
         self.thread = threading.Thread(target=self._worker_loop, daemon=True, name=f"Worker-{provider_name}")
         self.thread.start()
+
+    def _clean_stale_locks(self):
+        """
+        Removes Chrome SingletonLock files if they exist, to prevent 'Profile in use' errors
+        when we know no browser should be running for this worker.
+        """
+        lock_file = os.path.join(self.session_path, "SingletonLock")
+        socket_file = os.path.join(self.session_path, "SingletonSocket")
+        cookie_file = os.path.join(self.session_path, "SingletonCookie")
+        
+        for f in [lock_file, socket_file, cookie_file]:
+            if os.path.exists(f):
+                try:
+                    if os.path.islink(f):
+                        os.unlink(f)
+                    else:
+                        os.remove(f)
+                    logger.info(f"[{self.provider_name}] Cleaned stale lock: {f}")
+                except Exception as e:
+                    logger.warning(f"[{self.provider_name}] Failed to clean lock {f}: {e}")
 
     def perform_initial_login(self):
         """
@@ -34,7 +55,9 @@ class ProviderWorker:
         If cookies missing: Full Login (Heavy).
         """
         logger.info(f"[{self.provider_name}] Starting Login Sequence...")
+        self.status = "LOGGING_IN"
         try:
+            self._clean_stale_locks()
             temp_bot = Automator(
                 provider=self.provider_name,
                 headless=False,
@@ -45,10 +68,12 @@ class ProviderWorker:
             logger.info(f"[{self.provider_name}] Login/Check Successful. Persisting session...")
             temp_bot.close()
             logger.info(f"[{self.provider_name}] Browser closed. Ready.")
+            self.status = "READY"
             return True
             
         except Exception as e:
             logger.error(f"[{self.provider_name}] Login Failed: {e}")
+            self.status = "FAILED"
             try:
                 if 'temp_bot' in locals():
                     temp_bot.close()
@@ -77,8 +102,13 @@ class ProviderWorker:
 
                 if job_type == "generate":
                     try:
+                        if self.status != "READY":
+                             # Try to recover if not ready? For now, just warn.
+                             logger.warning(f"[{self.provider_name}] Processing request while status is {self.status}")
+
                         if self.bot is None:
                             logger.info(f"[{self.provider_name}] Waking up browser...")
+                            self._clean_stale_locks()
                             self.bot = Automator(
                                 provider=self.provider_name,
                                 headless=False,
@@ -118,7 +148,7 @@ class ProviderWorker:
 
 class SessionManager:
     """
-    Manages the BATCHED startup and routing of providers.
+    Manages the startup and routing of providers.
     """
     def __init__(self):
         self.workers: Dict[str, ProviderWorker] = {}
@@ -127,8 +157,7 @@ class SessionManager:
 
     async def start_providers(self):
         """
-        Batch 1: ChatGPT + AIStudio (Parallel)
-        Batch 2: Claude (Sequential)
+        Initialize only ChatGPT.
         """
         email = os.environ.get("GOOGLE_EMAIL")
         password = os.environ.get("GOOGLE_PASSWORD")
@@ -139,49 +168,21 @@ class SessionManager:
 
         creds = {"email": email, "password": password, "method": "google"}
         
-        # 1. Initialize Workers
-        providers_list = ["chatgpt", "aistudio", "claude"]
-        for p in providers_list:
-            self.workers[p] = ProviderWorker(p, creds, self.base_dir)
+        # 1. Initialize Worker
+        provider_name = "chatgpt"
+        self.workers[provider_name] = ProviderWorker(provider_name, creds, self.base_dir)
 
-        # ---------------------------------------------------------
-        # BATCH 1: ChatGPT & AIStudio
-        # ---------------------------------------------------------
-        batch_1_names = ["chatgpt", "aistudio"]
-        logger.info(f"--- Starting Batch 1: {', '.join(batch_1_names)} ---")
+        # 2. Start Login
+        logger.info(f"--- Starting Provider: {provider_name} ---")
+        worker = self.workers[provider_name]
         
-        tasks_1 = []
-        for name in batch_1_names:
-            worker = self.workers[name]
-            tasks_1.append(asyncio.to_thread(worker.perform_initial_login))
+        # Run login in thread
+        res = await asyncio.to_thread(worker.perform_initial_login)
         
-        results_1 = await asyncio.gather(*tasks_1, return_exceptions=True)
-        
-        for name, res in zip(batch_1_names, results_1):
-            status = "READY" if res is True else "FAILED"
-            logger.info(f"--- {name}: {status} ---")
+        status = "READY" if res is True else "FAILED"
+        logger.info(f"--- {provider_name}: {status} ---")
 
-        logger.info("Batch 1 complete. Cooling down Xvfb...")
-        await asyncio.sleep(2)
-
-        # ---------------------------------------------------------
-        # BATCH 2: Claude
-        # ---------------------------------------------------------
-        batch_2_names = ["claude"]
-        logger.info(f"--- Starting Batch 2: {', '.join(batch_2_names)} ---")
-        
-        tasks_2 = []
-        for name in batch_2_names:
-            worker = self.workers[name]
-            tasks_2.append(asyncio.to_thread(worker.perform_initial_login))
-            
-        results_2 = await asyncio.gather(*tasks_2, return_exceptions=True)
-
-        for name, res in zip(batch_2_names, results_2):
-            status = "READY" if res is True else "FAILED"
-            logger.info(f"--- {name}: {status} ---")
-
-        logger.info("All initialization batches finished.")
+        logger.info("Initialization finished.")
 
     async def generate(self, provider: str, prompt):
         if provider not in self.workers:

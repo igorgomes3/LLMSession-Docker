@@ -9,6 +9,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Install System Dependencies (Xvfb is kept for headless=False execution)
 RUN apt-get update && apt-get install -y \
+    git \
+    bash \
     xvfb \
     curl \
     build-essential \
@@ -23,6 +25,7 @@ RUN apt-get update && apt-get install -y \
     xdg-utils \
     && rm -rf /var/lib/apt/lists/*
 
+# App workdir (para root)
 WORKDIR /app
 
 # Dependencies
@@ -36,6 +39,10 @@ RUN playwright install-deps chromium
 # App Code
 COPY app ./app
 COPY scripts ./scripts
+
+# Normaliza quebras de linha (Windows -> Linux) no start.sh
+RUN sed -i 's/\r$//' ./scripts/start.sh
+
 RUN chmod +x ./scripts/start.sh
 
 # --- SECURITY FIX: Non-Root User Setup ---
@@ -62,8 +69,11 @@ RUN mkdir -p /tmp/.X11-unix && \
 # 5. Switch User
 USER llmuser
 ENV HOME=/home/llmuser
-# -----------------------------------------
+
+# Garante que o usuário não-root também esteja em /app
+WORKDIR /app
 
 EXPOSE 8000
 
-ENTRYPOINT ["./scripts/start.sh"]
+# Usa caminho absoluto para evitar problemas de diretório
+ENTRYPOINT ["/app/scripts/start.sh"]
